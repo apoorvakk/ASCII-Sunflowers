@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sunflower Point-Lines</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  canvas{position:fixed;inset:0;width:100%;height:100%;display:block}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<script>
+
+const TAU = Math.PI * 2;
+const cv = document.getElementById('gl');
+const gl = cv.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true });
+
+let _s = 20261110;
+function rand() { _s = (_s * 1664525 + 1013904223) >>> 0; return _s / 4294967296; }
+const rnd = (a, b) => a + rand() * (b - a);
+const clamp = (x, a = 0, b = 1) => x < a ? a : x > b ? b : x;
+const smooth = (a, b, x) => { x = clamp((x - a) / (b - a)); return x * x * (3 - 2 * x); };
+const mix3 = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const norm = v => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const LIGHT = norm([-0.35, 0.55, 0.78]);
+
+const PTS = [], HAIR = [], CONN = [];
+const surfSamples = [];               
+function put(arr, p, c, v, seed, flag) { arr.push(p[0], p[1], p[2], c[0], c[1], c[2], v[0], v[1], v[2], seed, flag); }
+
+function leafFrame(origin, dir, face) {
+  const X = norm(dir);
+  const dot = face[0] * X[0] + face[1] * X[1] + face[2] * X[2];
+  const Z = norm([face[0] - X[0] * dot, face[1] - X[1] * dot, face[2] - X[2] * dot]);
+  const Y = cross(Z, X);
+  return {
+    pt: p => [origin[0] + X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2], origin[1] + X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2], origin[2] + X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+    dir: p => [X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2], X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2], X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+  };
+}
+
+function petalSurface(o) {
+  const N = 140, R = new Float32Array(N + 1), Zt = new Float32Array(N + 1), PH = new Float32Array(N + 1);
+  let r = o.r0 !== undefined ? o.r0 : 0.03 * o.L, z = o.z0 || 0;
+  for (let i = 0; i <= N; i++) {
+    const u = i / N, ph = o.phi0 + o.a1 * u + o.a2 * u * u * u;
+    R[i] = r; Zt[i] = z; PH[i] = ph;
+    r += Math.sin(ph) * o.L / N; z += Math.cos(ph) * o.L / N;
+  }
+  const ca = Math.cos(o.az), sa = Math.sin(o.az);
+  const width = o.shape === 'leaf'
+    ? u => o.W * Math.pow(Math.sin(Math.PI * Math.pow(clamp(u, 0, 1), 0.54)), 0.76)
+    : o.shape === 'sun'
+      ? u => { const uc = clamp(u, 0, 1); return o.W * (0.24 * (1 - uc) * (1 - uc) + 0.92 * Math.pow(Math.sin(Math.PI * Math.pow(uc, 0.60)), 0.80)); }
+      : u => o.W * Math.pow(Math.sin(Math.PI * Math.pow(clamp(u, 0, 1), 0.72)), 0.74);
+  function pos(u, v) {
+    const uc = clamp(u, 0, 1), f = uc * N, i = Math.min(N - 1, f | 0), t = f - i;
+    const rr = R[i] + (R[i + 1] - R[i]) * t, zz = Zt[i] + (Zt[i + 1] - Zt[i]) * t, ph = PH[i] + (PH[i + 1] - PH[i]) * t;
+    const w = width(uc);
+    const nr = -Math.cos(ph), nz = Math.sin(ph);
+    const tw = o.tw * uc, ct = Math.cos(tw), st = Math.sin(tw);
+    const off = w * (-o.k * v * v
+      + o.ruf * Math.sin(uc * o.fr + o.ph + v * 1.3) * v * v * smooth(0.15, 0.6, uc)
+      + o.ruf * 0.5 * Math.sin(uc * o.fr * 2.3 + o.ph * 2 - v * 2.0) * Math.abs(v) * v * v * uc
+      + (o.shape === 'sun' ? 0.036 * Math.cos(v * 12.0) * (1 - v * v) * smooth(0.05, 0.45, uc) : 0)
+      - (o.shape === 'sun' ? 0.14 : o.shape === 'leaf' ? 0.13 : 0.08) * Math.exp(-(v * v) / 0.03));
+    const sv = v * w;                      // across
+    const sideAmt = sv * ct - off * st, nAmt = sv * st + off * ct;
+    const rad = rr + nr * nAmt, zloc = zz + nz * nAmt, tang = sideAmt + (o.bend * uc * uc + (o.sBend || 0) * Math.sin(Math.PI * uc) * uc) * o.L;
+    return [ca * rad - sa * tang, sa * rad + ca * tang, zloc];
+  }
+  function inner(u) { const i = Math.round(clamp(u, 0, 1) * N), ph = PH[i]; return [-Math.cos(ph) * ca, -Math.cos(ph) * sa, Math.sin(ph)]; }
+  return { pos, width, inner };
+}
+
+const C = {
+  rust: [0.56, 0.12, 0.008], orangeBase: [0.86, 0.28, 0.015], amber: [0.98, 0.52, 0.025],
+  gold: [1.00, 0.78, 0.08], yellow: [1.00, 0.90, 0.24], paleTip: [1.00, 0.97, 0.65],
+  spot: [0.08, 0.025, 0.005],
+  backRust: [0.64, 0.26, 0.025], backGold: [0.88, 0.54, 0.06], backOlive: [0.54, 0.42, 0.10],
+  diskDark: [0.07, 0.035, 0.015], diskMid: [0.24, 0.11, 0.035], diskRim: [0.58, 0.28, 0.04], diskPollen: [0.90, 0.58, 0.08],
+  leafD: [0.12, 0.26, 0.04], leafM: [0.30, 0.46, 0.09], leafL: [0.68, 0.76, 0.19],
+  stemD: [0.15, 0.30, 0.05], stemL: [0.42, 0.62, 0.14],
+};
+
+function addPetal(fr, o, mode, nPts, nHair) {
+  const S = petalSurface(o);
+  const spots = [];
+  if (mode === 'sun' || mode === 'leaf') {
+    const nSpots = mode === 'sun' ? 85 : 55;
+    for (let i = 0; i < nSpots; i++)
+      spots.push([0.05 + 0.85 * Math.pow(rand(), 1.05), rnd(-0.88, 0.88), rnd(0.004, 0.011) * o.L]);
+  }
+  for (let i = 0; i < nPts; i++) {
+    const u = Math.pow(rand(), 0.85), v = rnd(-1, 1), av = Math.abs(v);
+    const P = S.pos(u, v), e = 0.004;
+    const Pu = S.pos(u + e, v), Pv = S.pos(u, v + e);
+    let nl = norm(cross([Pu[0] - P[0], Pu[1] - P[1], Pu[2] - P[2]], [Pv[0] - P[0], Pv[1] - P[1], Pv[2] - P[2]]));
+    const ni = S.inner(u); if (nl[0] * ni[0] + nl[1] * ni[1] + nl[2] * ni[2] < 0) nl = [-nl[0], -nl[1], -nl[2]];
+    let n = fr.dir(nl);
+    const W = fr.pt(P);
+    let front = n[2] > 0; if (!front) n = [-n[0], -n[1], -n[2]];
+    let c;
+    if (mode === 'leaf' || mode === 'sepal') {
+      c = mix3(C.leafD, C.leafM, 0.25 + 0.65 * smooth(0.05, 0.7, u) + 0.15 * rand());
+      c = mix3(c, C.leafL, Math.max(smooth(0.55, 1.0, av) * 0.65, smooth(0.55, 1.0, u) * 0.7));
+      if (av < 0.045) c = mix3(c, C.leafL, 0.45);
+      if (mode === 'sepal') c = mix3(c, C.leafD, 0.35);
+    } else if (front) {
+      const innerLayer = !!o.inner;
+      const rib = 0.5 + 0.5 * Math.cos(v * 12.0);
+      const streak = 0.5 + 0.5 * Math.sin(v * 26.0 + Math.sin(u * 5.0) * 0.35);
+      c = mix3(C.rust, C.orangeBase, smooth(0.02, innerLayer ? 0.24 : 0.38, u));
+      c = mix3(c, C.amber, smooth(innerLayer ? 0.15 : 0.28, innerLayer ? 0.52 : 0.66, u));
+      c = mix3(c, C.gold, Math.max(smooth(0.36, 0.82, u) * 0.88, smooth(0.38, 0.88, av) * (0.45 + 0.35 * rib)));
+      if (av < 0.22) c = mix3(c, C.rust, (innerLayer ? 0.50 : 0.68) * (1 - av / 0.22) * (1 - smooth(0.55, 0.96, u)));
+      c = mix3(c, C.orangeBase, (1 - rib) * 0.28 * (1 - smooth(0.65, 1.0, u)));
+      c = mix3(c, C.amber, (1 - streak) * 0.18 * (1 - smooth(0.75, 1.0, u)));
+      c = mix3(c, C.yellow, Math.max(smooth(0.64, 0.96, av) * 0.62, smooth(0.66, 0.98, u) * 0.72) * (0.6 + 0.4 * rib));
+      c = mix3(c, C.paleTip, Math.max(smooth(0.86, 1.0, av) * 0.55, smooth(0.84, 1.0, u) * 0.62));
+    } else {
+      c = mix3(C.backRust, C.backOlive, (1 - smooth(0.0, 0.45, av)) * 0.48);
+      c = mix3(c, C.backGold, smooth(0.25, 0.78, u) * 0.65);
+      c = mix3(c, C.yellow, Math.max(smooth(0.70, 1.0, av) * 0.60, smooth(0.78, 1.0, u) * 0.55));
+    }
+    if (spots.length && (front || mode === 'leaf')) {
+      const w = S.width(u);
+      for (let s = 0; s < spots.length; s++) {
+        const sp = spots[s], du = (u - sp[0]) * o.L, dv = (v - sp[1]) * w;
+        if (du * du * 0.6 + dv * dv < sp[2] * sp[2]) { c = mix3(c, C.spot, mode === 'sun' ? 0.94 : 0.75); break; }
+      }
+    }
+    const diff = Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]);
+    let ao, rim = 0;
+    if (mode === 'sun') {
+      ao = o.inner ? (0.48 + 0.52 * smooth(0.0, 0.30, u)) : (0.32 + 0.68 * smooth(0.04, 0.48, u));
+      rim = Math.max(smooth(0.72, 1.0, av), smooth(0.75, 1.0, u)) * 0.24;
+    } else {
+      ao = 0.62 + 0.38 * smooth(0, 0.25, u);
+    }
+    let sh = (0.24 + 0.90 * Math.pow(diff, 0.85) + rim) * ao * (0.83 + 0.34 * rand());
+    if (rand() < 0.055) sh *= 1.48;                     // sparkle grains
+    c = [Math.min(1, c[0] * sh), Math.min(1, c[1] * sh), Math.min(1, c[2] * sh)];
+    put(PTS, W, c, [0, 0, 0], rand(), 0);
+    if (i % 14 === 0) surfSamples.push(W);
+  }
+  for (let i = 0; i < nHair; i++) {
+    const u = 0.06 + 0.94 * Math.pow(rand(), 0.8), v = rand() < 0.5 ? -1 : 1;
+    const P = S.pos(u, v), Q = S.pos(Math.min(1.02, u + 0.03 * rnd(-1, 2)), v * 1.3);
+    let d = norm([Q[0] - P[0], Q[1] - P[1], Q[2] - P[2]]);
+    d = norm([d[0] + rnd(-.45, .45), d[1] + rnd(-.45, .45), d[2] + rnd(-.45, .45)]);
+    const len = o.L * rnd(0.03, 0.08) * (rand() < 0.10 ? 2.1 : 1) * (mode === 'leaf' ? 0.55 : mode === 'sepal' ? 0.45 : 1);
+    const W = fr.pt(P), V = fr.dir(d).map(x => x * len);
+    const base = (mode === 'leaf' || mode === 'sepal') ? [0.65, 0.74, 0.44] : [0.95, 0.86, 0.62];
+    const tip = (mode === 'leaf' || mode === 'sepal') ? [0.95, 0.98, 0.90] : [1.0, 0.98, 0.94];
+    const seed = rand();
+    put(HAIR, W, base, V, seed, 0); put(HAIR, W, tip, V, seed, 1);
+  }
+}
+
+function petalOpts(L, az, inner, r0) {
+  return {
+    L: L * rnd(0.90, 1.07), W: L * (inner ? rnd(0.24, 0.29) : rnd(0.24, 0.30)), az,
+    r0, z0: inner ? 0.025 * L : -0.025 * L, shape: 'sun', inner,
+    phi0: inner ? rnd(0.92, 1.24) : rnd(1.20, 1.48),
+    a1: inner ? rnd(0.15, 0.55) : rnd(0.05, 0.45),
+    a2: inner ? rnd(-0.22, 0.68) : rnd(-0.42, 0.55),
+    tw: rnd(-0.48, 0.48), bend: rnd(-0.16, 0.16), k: rnd(0.24, 0.40),
+    ruf: rnd(0.14, 0.28), fr: rnd(14, 22), ph: rnd(0, TAU),
+  };
+}
+
+function addDisk(fr, R) {
+  const N = 9500, GA = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < N; i++) {
+    const rn = Math.sqrt((i + rand()) / N);
+    const th = i * GA + rnd(-0.18, 0.18);
+    const r = rn * R;
+    const cup = rn < 0.52
+      ? -0.08 * R * (1 - (rn / 0.52) * (rn / 0.52))
+      : 0.11 * R * Math.sin(Math.PI * (rn - 0.45) / 0.55);
+    const bump = 0.028 * R * (Math.sin(rn * 34) * Math.cos(th * 21) + rnd(-0.5, 0.5));
+    const p = [r * Math.cos(th), r * Math.sin(th), cup + bump];
+    const slope = rn < 0.52 ? -0.25 * rn : 0.35 * Math.cos(Math.PI * (rn - 0.45) / 0.55);
+    let n = fr.dir(norm([-Math.cos(th) * slope + rnd(-0.2, 0.2), -Math.sin(th) * slope + rnd(-0.2, 0.2), 1]));
+    if (n[2] < 0) n = n.map(x => -x);
+    let c;
+    if (rn < 0.55) {
+      c = mix3(C.diskDark, C.diskMid, rand() * 0.55);
+      if (rand() < 0.06) c = mix3(c, C.diskRim, 0.5);
+    } else if (rn < 0.88) {
+      c = mix3(C.diskMid, C.diskRim, smooth(0.55, 0.90, rn) * (0.35 + 0.65 * rand()));
+      if (rand() < 0.12) c = mix3(c, C.diskPollen, 0.75);
+    } else {
+      c = mix3(C.diskRim, C.diskPollen, 0.25 + 0.55 * rand());
+    }
+    const diff = Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2]);
+    const sh = (0.45 + 0.75 * diff) * rnd(0.75, 1.2);
+    const W = fr.pt(p);
+    put(PTS, W, c.map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0);
+    if (i % 25 === 0) surfSamples.push(W);
+    if (rn > 0.50 && i % 34 === 0) {
+      const d = fr.dir(norm([Math.cos(th) * 0.4 + rnd(-0.4, 0.4), Math.sin(th) * 0.4 + rnd(-0.4, 0.4), rnd(0.5, 1.0)])).map(x => x * R * rnd(0.06, 0.14));
+      const seed = rand();
+      put(HAIR, W, [0.45, 0.25, 0.08], d, seed, 0);
+      put(HAIR, W, [0.85, 0.62, 0.22], d, seed, 1);
+    }
+  }
+}
+
+function addSunflower(center, axis, S, opts = {}) {
+  const fr = frame(center, axis), base = rnd(0, TAU);
+  const R = 0.26 * S, L = 0.55 * S;
+  const n = opts.n || 7500;
+  for (let i = 0; i < 7; i++) {
+    const az = base + i * TAU / 7 + rnd(-0.15, 0.15);
+    addPetal(fr, { L: 0.34 * S, W: 0.12 * S, az, r0: R * 0.75, z0: -0.05 * S, shape: 'sepal', phi0: rnd(1.55, 1.85), a1: 0.3, a2: 0.35, tw: rnd(-0.2, 0.2), bend: 0, k: 0.2, ruf: 0.05, fr: 10, ph: rnd(0, TAU) }, 'sepal', 900, 35);
+  }
+  for (let k = 0; k < 2; k++) for (let i = 0; i < 8; i++) {
+    const az = base + i * TAU / 8 + (k ? TAU / 16 : 0) + rnd(-0.12, 0.12);
+    addPetal(fr, petalOpts(L, az, k === 1, R * (k ? 0.90 : 0.86)), 'sun', k ? n : n * 0.85 | 0, k ? 280 : 220);
+  }
+  addDisk(fr, R);
+}
+
+function frame(center, axis) {
+  const Z = norm(axis);
+  let X = cross([0, 1, 0], Z); if (Math.hypot(...X) < 1e-3) X = [1, 0, 0]; X = norm(X);
+  const Y = cross(Z, X);
+  return {
+    pt: p => [center[0] + X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2], center[1] + X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2], center[2] + X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+    dir: p => [X[0] * p[0] + Y[0] * p[1] + Z[0] * p[2], X[1] * p[0] + Y[1] * p[1] + Z[1] * p[2], X[2] * p[0] + Y[2] * p[1] + Z[2] * p[2]],
+  };
+}
+
+function addLeaf(origin, dir, face, L, opts = {}) {
+  const fr = leafFrame(origin, dir, face);
+  addPetal(fr, {
+    L, W: L * (opts.W || 0.42), az: 0, r0: 0.02 * L, shape: 'leaf',
+    phi0: opts.phi0 ?? rnd(1.18, 1.36), a1: opts.a1 ?? rnd(0.42, 0.65), a2: opts.a2 ?? rnd(0.35, 0.65),
+    tw: opts.tw ?? rnd(-.38, .38), bend: opts.bend ?? rnd(-.14, .14), sBend: opts.sBend ?? 0,
+    k: opts.k ?? 0.34, ruf: 0.08, fr: 9, ph: rnd(0, TAU),
+  }, 'leaf', 9500, 270);
+}
+
+function addBud(center, axis, L) {
+  const fr = frame(center, axis);
+  for (let i = 0; i < 9500; i++) {
+    const s = rand(), th = rnd(0, TAU), rib = Math.cos(5 * th);
+    const rad = 0.28 * L * Math.pow(Math.sin(Math.PI * Math.pow(s, 0.65)), 0.8) * (1 + 0.08 * rib);
+    const p = fr.pt([rad * Math.cos(th), rad * Math.sin(th), s * L]);
+    let n = fr.dir(norm([Math.cos(th), Math.sin(th), 0.25 - s * 0.5])); if (n[2] < 0) n = n.map(x => -x);
+    const isSepal = s < 0.42 || (rib > 0.28 && s < 0.78);
+    let c = isSepal
+      ? mix3(C.leafD, C.leafL, smooth(0.1, 0.7, s) * 0.65 + 0.15 * rand())
+      : mix3(C.orangeBase, C.gold, smooth(0.35, 0.9, s));
+    if (!isSepal && rib < -0.65) c = mix3(c, C.orangeBase, 0.65);
+    const sh = (0.35 + 0.8 * Math.max(0, n[0] * LIGHT[0] + n[1] * LIGHT[1] + n[2] * LIGHT[2])) * rnd(0.85, 1.15);
+    put(PTS, p, c.map(x => Math.min(1, x * sh)), [0, 0, 0], rand(), 0);
+    if (i % 14 === 0) surfSamples.push(p);
+    if (i % 18 === 0) {
+      const d = fr.dir(norm([Math.cos(th) + rnd(-.4, .4), Math.sin(th) + rnd(-.4, .4), rnd(-.2, .6)])).map(x => x * L * rnd(0.03, 0.07));
+      const seed = rand(); put(HAIR, p, isSepal ? [0.7, 0.8, 0.5] : [0.95, 0.85, 0.55], d, seed, 0); put(HAIR, p, [1, 0.98, 0.9], d, seed, 1);
+    }
+  }
+  for (let i = 0; i < 6; i++) {
+    addPetal(fr, { L: 0.48 * L, W: 0.14 * L, az: i * TAU / 6 + rnd(-0.1, 0.1), r0: 0.16 * L, shape: 'sepal', phi0: rnd(0.45, 0.75), a1: 0.25, a2: 0.3, tw: 0, bend: 0, k: 0.15, ruf: 0.04, fr: 8, ph: 0 }, 'sepal', 500, 25);
+  }
+}
+
+function addStem(a, ctrl, b, rad) {
+  for (let i = 0; i < 4500; i++) {
+    const t = rand(), m = 1 - t, th = rnd(0, TAU);
+    const c = [0, 1, 2].map(q => m * m * a[q] + 2 * m * t * ctrl[q] + t * t * b[q]);
+    const n = [Math.cos(th), 0, Math.sin(th)];
+    const p = [c[0] + n[0] * rad, c[1], c[2] + n[2] * rad];
+    const sh = (0.30 + 0.75 * Math.max(0, n[0] * LIGHT[0] + Math.abs(n[2]) * LIGHT[2])) * rnd(0.8, 1.15);
+    const baseC = mix3(C.stemD, C.stemL, 0.25 + 0.55 * rand());
+    put(PTS, p, [baseC[0] * sh, baseC[1] * sh, baseC[2] * sh], [0, 0, 0], rand(), 0);
+    if (i % 40 === 0) surfSamples.push(p);
+    if (i % 24 === 0) {
+      const d = [n[0] * 0.04 + rnd(-0.02, 0.02), rnd(-0.02, 0.03), n[2] * 0.04 + rnd(-0.02, 0.02)];
+      const seed = rand();
+      put(HAIR, p, [0.65, 0.78, 0.45], d, seed, 0);
+      put(HAIR, p, [0.95, 0.98, 0.88], d, seed, 1);
+    }
+  }
+}
+
+function buildScene() {
+  const root = [-0.04, -2.30, -0.22];
+  const F = [
+    { c: [-0.54, 0.88, 0.04], a: [-0.42, 0.18, 0.89], S: 1.05 },
+    { c: [0.54, 0.12, 0.22], a: [0.28, 0.04, 0.96], S: 1.05 },
+    { c: [-0.50, -0.78, 0.12], a: [-0.20, 0.44, 0.88], S: 0.98 },
+  ];
+  const bud = { c: [0.44, 1.18, -0.20], a: [0.24, 0.95, 0.18], L: 0.52 };
+  for (const f of [...F, bud]) {
+    const ax = norm(f.a), back = [f.c[0] - ax[0] * 0.65, f.c[1] - ax[1] * 0.65 - 0.25, f.c[2] - ax[2] * 0.65];
+    addStem(f.c, back, root, 0.034);
+  }
+  const archOrigin = [0.43, -0.58, 0.02];
+  addStem(archOrigin, [0.28, -0.34, -0.06], [0.00, -1.18, -0.20], 0.028);
+
+  addLeaf([0.16, 0.62, -0.18], [0.78, 0.56, 0.16], [-0.20, 0.35, 0.92], 0.78, { bend: 0.16, sBend: -0.16, tw: -0.35, phi0: 1.24, a1: 0.52, a2: 0.48 });
+  addLeaf([-0.12, -0.28, -0.14], [-0.88, 0.34, 0.12], [0.15, 0.38, 0.91], 0.78, { bend: -0.24, sBend: 0.10, tw: 0.32, phi0: 1.30, a1: 0.45, a2: 0.55 });
+  addLeaf(archOrigin, [0.46, -0.88, 0.14], [0.32, 0.28, 0.90], 0.76, { bend: 0.06, sBend: 0.22, tw: 0.42, phi0: 1.15, a1: 0.62, a2: 0.62, k: 0.36 });
+  addLeaf([-0.04, -1.58, -0.20], [-0.88, 0.22, 0.25], [0.10, 0.40, 0.90], 0.50, { bend: -0.18, sBend: 0.12, tw: 0.25, phi0: 1.26, a1: 0.50, a2: 0.45 });
+
+  addBud(bud.c, bud.a, bud.L);
+  for (const f of F) addSunflower(f.c, f.a, f.S);
+
+  const bins = new Map(), bh = 0.022;
+  surfSamples.forEach((p, i) => { const k = Math.floor(p[1] / bh); if (!bins.has(k)) bins.set(k, []); bins.get(k).push(i); });
+  let made = 0, guard = 0;
+  while (made < 6500 && guard++ < 220000) {
+    const a = surfSamples[rand() * surfSamples.length | 0];
+    const row = bins.get(Math.floor(a[1] / bh) + (rand() * 3 | 0) - 1); if (!row) continue;
+    const b = surfSamples[row[rand() * row.length | 0]], dx = Math.abs(a[0] - b[0]);
+    if (dx < 0.22 || dx > 1.35) continue;
+    const z = Math.min(a[2], b[2]) - rnd(0.2, 0.5), g = rnd(0.32, 0.92);
+    const col = [g, g * 0.96, g * 0.92];
+    put(CONN, [a[0], a[1], z], col, [0, 0, 0], rand(), 0);
+    put(CONN, [b[0], b[1], z], col, [0, 0, 0], rand(), 0);
+    made++;
+  }
+}
+buildScene();
+
+const VS = `
+attribute vec3 aPos, aCol, aVec; attribute vec2 aSF;
+uniform mat3 uR; uniform float uT, uF, uAsp, uPs, uAlpha, uBias, uHair;
+varying vec4 vC;
+vec3 flow(vec3 p, float t){
+  return vec3(
+    sin(p.y*1.9 + t*0.55) + 0.6*sin(p.z*3.1 + p.x*1.3 + t*0.37),
+    sin(p.x*2.2 + t*0.47 + 1.7) + 0.6*sin(p.z*2.7 - t*0.41 + p.y*0.9),
+    sin(p.x*2.9 + p.y*1.1 + t*0.43) + 0.6*sin(p.y*2.5 - t*0.52));
+}
+void main(){
+  float s = aSF.x, tip = aSF.y;
+  vec3 p = aPos;
+  p += 0.045 * flow(p, uT);                                   // slow breathing wobble
+  p += 0.012 * flow(p*3.7 + 4.0, uT*1.9);                     // finer ripple over the surface
+  p += 0.0035 * vec3(sin(uT*2.3 + s*90.0), cos(uT*2.9 + s*70.0), sin(uT*1.7 + s*50.0));  // grain shimmer
+  vec3 hv = aVec * uHair * (0.7 + 0.5*sin(uT*1.4 + s*40.0));
+  hv += length(aVec) * 0.4 * vec3(sin(uT*2.1 + s*61.0), cos(uT*1.7 + s*47.0), sin(uT*1.3 + s*29.0));
+  p += tip * hv;
+  vec3 q = uR * p;
+  float w = 6.0 - q.z;
+  gl_Position = vec4(q.x*uF/uAsp, (q.y + 0.22)*uF, (-q.z*0.15 - uBias)*w, w);
+  gl_PointSize = uPs * 6.0 / w;
+  vC = vec4(aCol, uAlpha * (1.0 - 0.45*tip));
+}`;
+const FS = `precision mediump float; varying vec4 vC; void main(){ gl_FragColor = vC; }`;
+function sh(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+const prog = gl.createProgram();
+gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+gl.linkProgram(prog); gl.useProgram(prog);
+const loc = {}; for (const n of ['aPos', 'aCol', 'aVec', 'aSF']) loc[n] = gl.getAttribLocation(prog, n);
+const U = {}; for (const n of ['uR', 'uT', 'uF', 'uAsp', 'uPs', 'uAlpha', 'uBias', 'uHair']) U[n] = gl.getUniformLocation(prog, n);
+
+function buf(arr) { const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(arr), gl.STATIC_DRAW); return { b, n: arr.length / 11 }; }
+const B = { pts: buf(PTS), hair: buf(HAIR), conn: buf(CONN) };
+function bind(o) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, o.b); const S = 44;
+  gl.enableVertexAttribArray(loc.aPos); gl.vertexAttribPointer(loc.aPos, 3, gl.FLOAT, false, S, 0);
+  gl.enableVertexAttribArray(loc.aCol); gl.vertexAttribPointer(loc.aCol, 3, gl.FLOAT, false, S, 12);
+  gl.enableVertexAttribArray(loc.aVec); gl.vertexAttribPointer(loc.aVec, 3, gl.FLOAT, false, S, 24);
+  gl.enableVertexAttribArray(loc.aSF); gl.vertexAttribPointer(loc.aSF, 2, gl.FLOAT, false, S, 36);
+}
+
+let W, H, DPR;
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight; cv.width = W * DPR; cv.height = H * DPR;
+  gl.viewport(0, 0, cv.width, cv.height);
+}
+addEventListener('resize', resize); resize();
+
+const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+addEventListener('pointermove', e => { mouse.tx = e.clientX / W * 2 - 1; mouse.ty = e.clientY / H * 2 - 1; });
+let paused = false, t = 0, last = performance.now();
+addEventListener('keydown', e => { if (e.key === ' ') { paused = !paused; e.preventDefault(); } });
+
+function frameLoop(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; if (!paused) t += dt;
+  mouse.x += (mouse.tx - mouse.x) * 0.05; mouse.y += (mouse.ty - mouse.y) * 0.05;
+  const ay = Math.sin(t * 0.23) * 0.10 + mouse.x * 0.28, ax = Math.sin(t * 0.17 + 1) * 0.04 + mouse.y * 0.16;
+  const cy = Math.cos(ay), sy = Math.sin(ay), cx = Math.cos(ax), sx = Math.sin(ax);
+  // R = Rx * Ry  (column-major)
+  const R = [cy, sx * sy, -cx * sy, 0, cx, sx, sy, -sx * cy, cx * cy];
+  const asp = cv.width / cv.height;
+  gl.depthMask(true);   // must be on, or the depth buffer is never cleared
+  gl.clearColor(0, 0, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL);
+  gl.uniformMatrix3fv(U.uR, false, R);
+  gl.uniform1f(U.uT, t); gl.uniform1f(U.uAsp, asp);
+  gl.uniform1f(U.uF, Math.min(6 / 2.0, 6 * asp / 1.8));
+  gl.uniform1f(U.uPs, Math.max(1.6, Math.min(cv.height, cv.width * 1.2) / 900 * 2.5));
+  gl.uniform1f(U.uHair, 1.0 + 0.45 * Math.sin(t * 0.55));
+
+  gl.disable(gl.BLEND); gl.depthMask(true);
+  gl.uniform1f(U.uAlpha, 1); gl.uniform1f(U.uBias, 0);
+  bind(B.pts); gl.drawArrays(gl.POINTS, 0, B.pts.n);
+
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  gl.uniform1f(U.uAlpha, 0.2);
+  bind(B.conn); gl.drawArrays(gl.LINES, 0, B.conn.n);
+  gl.uniform1f(U.uAlpha, 0.7); gl.uniform1f(U.uBias, 0.004);
+  bind(B.hair); gl.drawArrays(gl.LINES, 0, B.hair.n);
+  requestAnimationFrame(frameLoop);
+}
+requestAnimationFrame(frameLoop);
+</script>
+</body>
+</html>
